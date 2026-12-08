@@ -1,71 +1,36 @@
-import pytest
+def pytest_sessionfinish(session, exitstatus):
+    """Prevent leftover multiprocessing.Queue feeder threads from hanging exit.
 
-from freemocap.core_processes.process_motion_capture_videos.process_recording_headless import (
-    process_recording_headless,
-    find_calibration_toml_path,
-)
-from freemocap.data_layer.recording_models.recording_info_model import RecordingInfoModel
-from freemocap.utilities.download_sample_data import (
-    download_test_data,
-)
+    Every multiprocessing.Queue registers an untimed atexit finalizer that
+    joins its internal feeder thread regardless of daemon status. Across the
+    e2e/slow pipeline tests, dozens of Queues get created (pubsub topics,
+    per-node progress queues, skellylogs' process-wide websocket log queue,
+    skellycam's own camera-event pubsub, ...); some end up with a feeder
+    thread parked forever writing to a pipe nobody reads anymore (e.g. a
+    child process died, or -- for the websocket log queue -- nothing ever
+    drains it in a plain pytest run once its OS pipe buffer fills). Any one
+    of those makes Py_FinalizeEx block forever, so pytest prints its summary
+    but the process never exits (see PR #896 CI investigation).
 
+    We've since closed off several of these leaks at the source (see
+    freemocap/pubsub/pubsub_abcs.py and
+    freemocap/core/pipeline/abcs/base_node_abc.py), but some live in
+    third-party dependencies (skellycam, skellylogs) we don't control from
+    here. This sweep is the reliable backstop: cancel every live Queue's
+    join-thread finalizer at session end so exit can never hang on one we
+    missed.
 
-class SessionInfo:
-    sample_session_folder_path: str
-    recording_info_model: RecordingInfoModel
+    Unlike the two source-level fixes above (which skip the flush-wait while
+    the app could still be running), this one is unconditionally safe: it
+    only runs once the whole pytest session is ending, so by definition
+    nothing is left to read a message anyway, flushed or not.
+    """
+    import gc
+    import multiprocessing.queues
 
-
-def pytest_sessionstart():
-    SessionInfo.sample_session_folder_path = download_test_data()
-    calibration_toml_path = find_calibration_toml_path(SessionInfo.sample_session_folder_path)
-    SessionInfo.recording_info_model = RecordingInfoModel(
-        recording_folder_path=SessionInfo.sample_session_folder_path, active_tracker="mediapipe"
-    )
-    # TODO: make this configurable to be able to take different trackers
-    process_recording_headless(
-        recording_path=SessionInfo.sample_session_folder_path,
-        path_to_camera_calibration_toml=calibration_toml_path,
-        recording_info_model=SessionInfo.recording_info_model,
-        run_blender=False,
-        make_jupyter_notebook=False,
-        use_tqdm=False,
-    )
-
-
-@pytest.fixture
-def sample_session_path():
-    return SessionInfo.sample_session_folder_path
-
-
-@pytest.fixture
-def synchronized_video_folder_path():
-    return SessionInfo.recording_info_model.synchronized_videos_folder_path
-
-
-@pytest.fixture
-def data_folder_path():
-    return SessionInfo.recording_info_model.output_data_folder_path
-
-
-@pytest.fixture
-def raw_skeleton_data():
-    return SessionInfo.recording_info_model.raw_data_3d_npy_file_path
-
-
-@pytest.fixture
-def total_body_center_of_mass_data():
-    return SessionInfo.recording_info_model.total_body_center_of_mass_npy_file_path
-
-
-@pytest.fixture
-def image_tracking_data():
-    return SessionInfo.recording_info_model.data_2d_npy_file_path
-
-
-@pytest.fixture
-def reprojection_error_data():
-    return SessionInfo.recording_info_model.reprojection_error_data_npy_file_path
-
-
-if __name__ == "__main__":
-    pytest_sessionstart()
+    for obj in gc.get_objects():
+        if isinstance(obj, multiprocessing.queues.Queue):
+            try:
+                obj.cancel_join_thread()
+            except Exception:
+                pass
